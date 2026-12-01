@@ -10,7 +10,7 @@ Bilibili Time Machine filters videos and comments by a cutoff date and plays ani
 
 | What you want | How it works |
 | --- | --- |
-| See only content from before a chosen date | Set a cutoff to filter video cards, loaded comments, and XML danmaku; optionally let the cutoff advance with time |
+| See only content from before a chosen date | Set a cutoff to filter video cards, loaded comments, and danmaku. You can also let the cutoff advance with time |
 | Watch cartoons like a TV channel | Arrange shows and episodes in Animation Time Machine, alternate between shows or finish one at a time, and resume later |
 | Add public-service ad breaks | Choose clips and an interval; animation can pause mid-episode, while ordinary viewing waits until the video ends. Ads are always skippable |
 | Leave fewer gaps on the filtered homepage | Use tags from your favorite folders to find videos before the cutoff, filling empty slots without replacing visible content |
@@ -23,7 +23,7 @@ The tool uses content still available on Bilibili. It cannot restore historical 
 
 [Installation](#installation) · [Watch animation](#watch-animation) · [Ad breaks](#configure-public-service-ads) · [Browse by date](#browse-with-a-date-in-the-past) · [Troubleshooting](#troubleshooting-and-limitations) · [Contributing](#contributing)
 
-> Version scope: this guide covers `v0.4.1`. Version `v0.4.0` does not include account-bound folder selections, failed-save retry, or the later search and interface fixes. Check the corresponding [Release notes](https://github.com/LeKZzzz/bilibili-time-machine/releases) before installing. See [Version and compatibility](#version-and-compatibility) for tested and untested scenarios.
+> This guide covers `v0.4.2`. Filtering protobuf danmaku segments on regular video pages starts with `v0.4.2`. Check the corresponding [Release notes](https://github.com/LeKZzzz/bilibili-time-machine/releases) before installing. See [Version and compatibility](#version-and-compatibility) for the test coverage.
 
 <details>
 <summary>Preview: time filtering, Animation Time Machine, and favorites</summary>
@@ -162,7 +162,7 @@ The default is **up to 3 folders, reading 50 videos per folder**, adjustable in 
 | Content is hidden because its time cannot be verified | Try increasing “发布时间查询上限” (Publication-time lookup limit) in advanced settings, then refresh the page. Content whose time still cannot be verified stays hidden |
 | Progress differs after exiting or changing installation methods | Exiting saves progress, but the extension and userscript do not share storage. Forcibly closing the browser may lose the last unsaved seconds |
 
-Comments are filtered only when loaded; the tool does not fetch the full comment history. Danmaku filtering currently supports XML, not protobuf segments. Changes to Bilibili pages and players can affect compatibility; site-wide coverage is not guaranteed.
+Comments are filtered as they load. On regular video pages, the filter supports XML danmaku and the web player's protobuf segments. After changing the cutoff, refresh the page to have the player request previously loaded segments again. Changes to Bilibili pages and players can affect compatibility.
 
 Changing episodes across pages may exit fullscreen. Compatibility can vary by browser, installation method, and source. When reporting an issue, include your installation method, browser version, and steps to reproduce it. See [Version and compatibility](#version-and-compatibility) for tested and untested scenarios.
 
@@ -206,6 +206,8 @@ Report problems through [GitHub Issues](https://github.com/LeKZzzz/bilibili-time
 
 ### Version and compatibility
 
+`v0.4.2` fixes filtering on profile uploads and the animation category, search pagination, the settings panel on short viewports, and repeated scans on long home feeds. It adds protobuf danmaku filtering on regular video pages. Local builds before the version bump verified member playback resume, automatic episode changes, native fullscreen, and one controlled buffering recovery in Chrome. The Tampermonkey installation verified saving and restoring settings after a browser restart, filtering live danmaku responses, and brief playback of a regular video. Member playback, continuous playback, resume, and ad scenarios in Tampermonkey still need testing.
+
 <details>
 <summary>v0.4.1 fixes and compatibility checks (2026-11-19)</summary>
 
@@ -214,8 +216,6 @@ Report problems through [GitHub Issues](https://github.com/LeKZzzz/bilibili-time
 `v0.4.1` fixes isolation of search repagination and lookup budgets when search conditions change, XHR response-filtering timing, account-bound favorite sources, failed-save retry, and save ordering across page navigation. It also improves short-screen dialogs, keyboard focus, and error feedback. After upgrading from an older version, select your favorite folders again; do the same after switching Bilibili accounts. This version also removes repeated interface instructions and fixes automatic cutoff advancement during the daylight-saving fall-back hour.
 
 Fixes checked on 2026-11-10 passed a fixed-directory extension upgrade that retained settings, playlists, and progress, plus account reselection, failed-save retry, and save ordering across page navigation. An installed MV3 build passed representative playback flows using controlled media fixtures; one anonymous Bilibili sample also played for about 1–3 seconds. After a persistent Tampermonkey installation in one isolated profile, two normal browser restarts both ran the script automatically and restored GM settings. The entry point also appeared on an anonymous Bilibili page after restarting. Later fixes checked on 2026-11-17 and 2026-11-18 passed local tests, production and development builds, and relevant controlled browser checks, without new installed-playback acceptance tests. These fixes are included in `v0.4.1`; the published `v0.4.0` packages remain unchanged.
-
-Member-content playback evidence still comes from the installed Chrome extension tested on 2026-10-27, covering the episode changes, progress recovery, and member-content ad recovery available then. Complete Tampermonkey playback flows, native fullscreen on member content, and continuous buffering remain unverified in the current version. Fixtures and brief playback samples do not establish full-episode or universal source compatibility.
 
 </details>
 

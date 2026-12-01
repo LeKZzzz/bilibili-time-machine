@@ -11,14 +11,18 @@ export interface DanmakuAdaptResult {
   reason?: 'unsupported-url' | 'parse-failed';
 }
 
-const DANMAKU_PATH = /(?:\/x\/v1\/dm\/list|\/x\/v2\/dm\/web|\/danmaku|\.xml)(?:\/|$)/i;
+const DANMAKU_PATH = /(?:\/x\/v1\/dm\/list(?:\.so)?|\/danmaku|\.xml)(?:\/|$)/i;
+const DANMAKU_SEGMENT_PATH = /^\/x\/v2\/dm\/(?:wbi\/web|web|list)\/seg\.so$/i;
 
-export function isDanmakuUrl(url: string): boolean {
+export function danmakuResponseFormat(url: string): 'xml' | 'protobuf' | null {
+  let path: string;
   try {
-    return DANMAKU_PATH.test(new URL(url, window.location.href).pathname);
+    path = new URL(url, typeof window === 'undefined' ? undefined : window.location.href).pathname;
   } catch {
-    return DANMAKU_PATH.test(url.split('?')[0]);
+    path = url.split('?')[0];
   }
+  if (DANMAKU_SEGMENT_PATH.test(path)) return 'protobuf';
+  return DANMAKU_PATH.test(path) ? 'xml' : null;
 }
 
 export function adaptDanmakuXml(xml: unknown, options: DanmakuAdapterOptions): DanmakuAdaptResult {
@@ -39,7 +43,7 @@ export function adaptDanmakuResponse(
   xml: unknown,
   options: DanmakuAdapterOptions,
 ): DanmakuAdaptResult {
-  if (!isDanmakuUrl(url)) {
+  if (danmakuResponseFormat(url) !== 'xml') {
     return { handled: false, result: { ok: false, xml: '', records: [], hiddenCount: 0, reason: 'empty' }, reason: 'unsupported-url' };
   }
   return adaptDanmakuXml(xml, options);

@@ -2,6 +2,7 @@
 
 import { describe, expect, it, afterEach, vi } from 'vitest';
 import { filterVideoPayloadDetailed, installNetworkHook } from '../../src/page/network-hook';
+import danmakuXml from '../fixtures/core-danmaku.xml?raw';
 
 const config = {
   cutoffMinute: '2020-01-01T00:00',
@@ -14,6 +15,7 @@ class FakeXhr extends EventTarget {
   static instances: FakeXhr[] = [];
   responseType = '';
   readyState = 0;
+  status = 200;
   private rawText = '';
   private rawResponse: unknown = '';
   url = '';
@@ -53,7 +55,8 @@ class FakeXhr extends EventTarget {
 
   complete(body: string | unknown): void {
     this.rawText = typeof body === 'string' ? body : JSON.stringify(body);
-    if (this.responseType === 'json') {
+    if (this.responseType === 'arraybuffer') this.rawResponse = body;
+    else if (this.responseType === 'json') {
       this.rawResponse = typeof body === 'string' ? JSON.parse(body) as unknown : body;
     } else this.rawResponse = this.rawText;
     this.readyState = 4;
@@ -331,6 +334,70 @@ describe('page network hook XHR JSON responses', () => {
     expect(xhr.responseText).toBe('unchanged');
     expect(xhr.response).toBe('unchanged');
     handle.uninstall();
+  });
+});
+
+describe('page network hook XML danmaku responses', () => {
+  it.each([
+    { enabled: true, expected: ['before'] },
+    { enabled: false, expected: ['before', 'exact', 'after'] },
+  ])('handles the Bilibili list.so endpoint with enabled=$enabled', async ({ enabled, expected }) => {
+    window.XMLHttpRequest = FakeXhr as unknown as typeof XMLHttpRequest;
+    const handle = installNetworkHook({
+      target: window,
+      config: { ...config, enabled, cutoffMinute: '2025-10-09T16:54:20+08:00' },
+      fetch: async () => new Response(danmakuXml, { headers: { 'Content-Type': 'text/xml' } }),
+    });
+    const url = 'https://api.bilibili.com/x/v1/dm/list.so?oid=19936286';
+    const readMessages = (xml: string) => [...new DOMParser().parseFromString(xml, 'application/xml').querySelectorAll('d')]
+      .map((record) => record.textContent);
+
+    try {
+      const response = await window.fetch(url);
+      expect(readMessages(await response.text())).toEqual(expected);
+
+      const xhr = new window.XMLHttpRequest() as unknown as FakeXhr;
+      xhr.open('GET', url);
+      xhr.send();
+      xhr.complete(danmakuXml);
+      expect(readMessages(xhr.responseText)).toEqual(expected);
+    } finally {
+      handle.uninstall();
+    }
+  });
+});
+
+describe('page network hook protobuf danmaku responses', () => {
+  // 三条记录的 ctime 分别为 1、2、3，字段 5 模拟播放器使用的外层元数据。
+  const segment = Uint8Array.of(10, 2, 64, 1, 10, 2, 64, 2, 10, 2, 64, 3, 42, 1, 13);
+  const filtered = Uint8Array.of(10, 2, 64, 1, 42, 1, 13);
+  const wbi = 'https://api.bilibili.com/x/v2/dm/wbi/web/seg.so?oid=19936286&segment_index=2&w_rid=test';
+  const legacy = 'https://api.bilibili.com/x/v2/dm/web/seg.so?oid=19936286&segment_index=1';
+  const view = 'https://api.bilibili.com/x/v2/dm/web/view?oid=19936286';
+
+  it.each([
+    { url: wbi, enabled: true, expected: filtered },
+    { url: legacy, enabled: true, expected: filtered },
+    { url: wbi, enabled: false, expected: segment },
+    { url: view, enabled: true, expected: segment },
+  ])('handles $url with enabled=$enabled', async ({ url, enabled, expected }) => {
+    window.XMLHttpRequest = FakeXhr as unknown as typeof XMLHttpRequest;
+    const fetch = vi.fn(async () => new Response(segment, { headers: { 'Content-Type': 'application/octet-stream' } }));
+    const handle = installNetworkHook({ target: window, config: { ...config, enabled, cutoffMinute: '1970-01-01T00:00:02+00:00' }, fetch });
+    try {
+      const response = await window.fetch(url);
+      expect(fetch).toHaveBeenCalledWith(url, undefined);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(expected);
+      const xhr = new window.XMLHttpRequest() as unknown as FakeXhr;
+      xhr.open('GET', url);
+      xhr.responseType = 'arraybuffer';
+      xhr.send();
+      xhr.complete(segment.buffer);
+      expect(new Uint8Array(xhr.response as ArrayBuffer)).toEqual(expected);
+      expect(() => xhr.responseText).toThrowError(expect.objectContaining({ name: 'InvalidStateError' }));
+    } finally {
+      handle.uninstall();
+    }
   });
 });
 

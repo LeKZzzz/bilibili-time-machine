@@ -69,12 +69,15 @@ function readCardRecord(card: Element): VideoRecord {
   const value = (name: string) => element.getAttribute(`data-${name}`) || card.querySelector(`[data-${name}]`)?.getAttribute(`data-${name}`) || undefined;
   const href = card.querySelector<HTMLAnchorElement>('a[href*="/video/BV"], a[href*="/video/av"]')?.getAttribute('href') || '';
   const videoId = /\/video\/(BV[0-9A-Za-z]+|av\d+)/i.exec(href)?.[1];
-  const displayed = parseDisplayedCardDate(card.querySelector<HTMLElement>('.bili-video-card__info--date')?.textContent);
+  const displayed = parseDisplayedCardDate(
+    card.querySelector('.bili-video-card__info--date, .bili-video-card__subtitle > span')?.textContent
+      ?? card.querySelector('.bili-video-card__text > span:last-child')?.textContent?.split(' · ').at(-1),
+  );
   return {
     bvid: value('bvid') || (videoId?.toLowerCase().startsWith('bv') ? videoId : undefined),
     aid: value('aid'),
     pubdate: value('pubdate') || displayed?.timestamp,
-    ...(displayed ? { __dateOnly: true } : {}),
+    ...(displayed && !value('pubdate') ? { __dateOnly: true } : {}),
     pic: card.querySelector('img')?.getAttribute('src') || undefined,
     title: element.getAttribute('title') || card.querySelector('[title]')?.getAttribute('title') || undefined,
   };
@@ -208,10 +211,11 @@ export function createVideoController(options: VideoControllerOptions): VideoCon
       hidden: cards.hidden + mainVideo.hidden + dynamics.hidden,
       unknown: cards.unknown + mainVideo.unknown + dynamics.unknown,
     };
-    if (config.enabled && config.cutoffMinute && fetchVideo) {
+    const remainingBudget = config.supplementBudget - attempted.size;
+    // 补请求额度用尽后继续过滤卡片，无需再读取整页卡片以生成候选。
+    if (config.enabled && config.cutoffMinute && fetchVideo && remainingBudget >= 1) {
       const cards = cardSelector(root);
       const records = cards.map(readCardRecord);
-      const remainingBudget = Math.max(0, config.supplementBudget - attempted.size);
       const plan = planVideoSupplements(records.filter((record) => !attempted.has(String(record.bvid))), remainingBudget);
       const candidates = plan.candidates.filter((candidate) => !pending.has(candidate.bvid));
       const scanGeneration = budgetGeneration;

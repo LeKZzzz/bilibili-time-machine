@@ -3,7 +3,6 @@ import { createNoticeManager } from '../ui/notice';
 import { DEFAULT_FILTER_CONFIG } from '../core/types';
 import { createPageVideoFetcher, createVideoController } from './video-controller';
 import { matchSupportedRoute } from '../routes/match';
-import { createNativeSearchFilter } from './native-search-filter';
 import { resolveAutoAdvanceConfig } from '../core/auto-advance';
 import { configLog, devLog } from '../core/dev-log';
 import { createFavoriteHomeFillController, type FavoriteHomeFillController } from './favorite-home-fill-controller';
@@ -65,9 +64,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
   let configReady = false;
   let mounted = true;
   const notices = createNoticeManager({ document: documentRef });
-  const nativeSearchFilter = matchSupportedRoute(window.location).kind === 'search'
-    ? createNativeSearchFilter(documentRef)
-    : null;
   const controller = createVideoController({
     root: documentRef,
     config: current,
@@ -92,7 +88,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
     current = next;
     controller.updateCutoff(next.cutoffMinute);
     favoriteFill.updateConfig(next);
-    nativeSearchFilter?.apply(next);
     panel?.update(next);
     send(next);
   };
@@ -115,7 +110,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
       if (__TIME_FILTER_DEV__) devLog.log(configLog('config-changed', current, 'mv3-content'));
       controller.updateConfig(current);
       favoriteFill?.updateConfig(current);
-      nativeSearchFilter?.apply(current);
       send(current);
       const configToSave = current;
       // 顺序写入，避免较早的慢写入覆盖用户刚修改的设置。
@@ -141,7 +135,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
     if (__TIME_FILTER_DEV__) devLog.log(configLog('config-loaded', current, 'mv3-content'));
     controller.updateConfig(current);
     favoriteFill?.updateConfig(current);
-    nativeSearchFilter?.apply(current);
     panel?.update(current);
     send(current);
   }).catch(() => {
@@ -158,7 +151,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
       favoriteFill?.disconnect();
       if (initialScanTimer !== undefined) window.clearTimeout(initialScanTimer);
       if (autoAdvanceTimer !== undefined) window.clearInterval(autoAdvanceTimer);
-      nativeSearchFilter?.destroy();
       panel?.destroy();
       notices.destroy();
       window.removeEventListener('message', onMessage);
