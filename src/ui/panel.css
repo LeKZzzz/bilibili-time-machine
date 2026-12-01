@@ -206,6 +206,16 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px 
   .cutoff-grid { grid-template-columns: minmax(0, 1fr); }
   .favorite-actions .ui-btn { padding-inline: 4px; }
 }
+@media (max-height: 450px) {
+  .shell:has(.card:not([hidden])) { top: 4px; bottom: 4px; }
+  .toggle { flex-shrink: 0; }
+  .card { min-height: 0; max-height: none; margin-top: 0; overflow: clip; }
+  .title, .tag-dialog-title { padding-block: 4px; }
+  .panel-tabs { margin-bottom: 0; }
+  .panel-footer, .dialog-actions { padding-block: 6px; }
+  .playback-footer { max-height: min(28dvh, 64px); }
+  .playback-view .dialog-body { padding-bottom: 8px; }
+}
 @media (pointer: coarse) {
   .ui-btn, .panel-tab, .help, summary, .switch { min-height: 44px; height: auto; }
   .close.ui-btn { width: 44px; min-height: 44px; height: 44px; }
