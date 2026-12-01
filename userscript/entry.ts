@@ -4,7 +4,6 @@ import { DEFAULT_FILTER_CONFIG } from '../src/core/types';
 import { installNetworkHook, type NetworkHookHandle } from '../src/page/network-hook';
 import { matchSupportedRoute } from '../src/routes/match';
 import { createPageVideoFetcher, createVideoController } from '../src/runtime/video-controller';
-import { createNativeSearchFilter } from '../src/runtime/native-search-filter';
 import { getSearchRepagination, type SearchRepaginationHandle } from '../src/runtime/search-repagination';
 import { resolveAutoAdvanceConfig } from '../src/core/auto-advance';
 import { configLog, devLog } from '../src/core/dev-log';
@@ -98,7 +97,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
   let configReady = false;
   let mounted = true;
   const notices = createNoticeManager({ document: documentRef });
-  const nativeSearchFilter = route.kind === 'search' ? createNativeSearchFilter(documentRef) : null;
   const repagination: SearchRepaginationHandle | null = route.kind === 'search'
     ? getSearchRepagination({ document: documentRef, target, onNotice: () => { if (configReady) notices.show('未能补充更多搜索结果，当前结果仍按截止时间筛选。', 'repagination-failed'); } })
     : null;
@@ -126,7 +124,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
     current = next;
     controller.updateCutoff(next.cutoffMinute);
     favoriteFill.updateConfig(next);
-    nativeSearchFilter?.apply(next);
     repagination?.apply(next);
     panel?.update(next);
     sendBridgeMessage(next);
@@ -165,7 +162,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
       if (__TIME_FILTER_DEV__) devLog.log(configLog('config-changed', current, 'userscript'));
       controller.updateConfig(current);
       favoriteFill?.updateConfig(current);
-      nativeSearchFilter?.apply(current);
       repagination?.apply(current);
       sendBridgeMessage(current);
       const configToSave = current;
@@ -188,7 +184,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
     current = resolveAutoAdvanceConfig(config);
     controller.updateConfig(current);
     favoriteFill?.updateConfig(current);
-    nativeSearchFilter?.apply(current);
     repagination?.apply(current);
     panel?.update(current);
     sendBridgeMessage(current);
@@ -206,7 +201,6 @@ function start(documentRef: Document = document, deferScan = false): { destroy: 
       hook?.uninstall();
       if (initialScanTimer !== undefined) target.clearTimeout(initialScanTimer);
       if (autoAdvanceTimer !== undefined) target.clearInterval(autoAdvanceTimer);
-      nativeSearchFilter?.destroy();
       repagination?.destroy();
       controller.disconnect();
       favoriteFill?.disconnect();

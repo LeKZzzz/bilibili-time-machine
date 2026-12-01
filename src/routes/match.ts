@@ -19,9 +19,9 @@ export interface RouteMatch {
 
 const SUPPORTED_HOSTS = new Set(['www.bilibili.com', 'search.bilibili.com', 'space.bilibili.com', 't.bilibili.com']);
 const VIDEO_PATH = /^\/video\/(?:av\d+|bv[0-9a-z]+)(?:\/|$)/i;
-const SPACE_VIDEO_PATH = /^\/[^/]+\/video(?:\/|$)/i;
+const SPACE_VIDEO_PATH = /^\/[^/]+\/(?:video|upload\/video)(?:\/|$)/i;
 const SPACE_DYNAMIC_PATH = /^\/[^/]+\/dynamic(?:\/|$)/i;
-const PARTITION_PATH = /^\/(?:v|channel)(?:\/|$)/i;
+const PARTITION_PATH = /^\/(?:v|channel)(?:\/|$)|^\/c\/[^/]+(?:\/|$)/i;
 
 function readHost(location: LocationLike): string {
   if (typeof location.hostname === 'string' && location.hostname) return location.hostname.toLowerCase();

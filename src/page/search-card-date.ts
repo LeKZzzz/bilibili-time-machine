@@ -7,7 +7,7 @@ export function parseDisplayedCardDate(text: string | null | undefined, now = ne
   let match = /^(\d{4})年(\d{1,2})月(\d{1,2})日$/.exec(value);
   if (match) date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
   if (!date) {
-    match = /^(\d{1,2})月(\d{1,2})日$/.exec(value);
+    match = /^(\d{1,2})(?:月|-)(\d{1,2})日?$/.exec(value);
     if (match) {
       date = new Date(now.getFullYear(), Number(match[1]) - 1, Number(match[2]));
       if (date.getTime() > now.getTime() + 86400000) date.setFullYear(date.getFullYear() - 1);

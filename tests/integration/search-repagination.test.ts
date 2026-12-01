@@ -7,9 +7,8 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import {
   collectSearchPayload,
   createSearchRepagination,
-  createNativePageDriver,
+  searchProbeUrl,
   readSearchLocation,
-  writeSearchFooter,
   type SearchRepaginationHandle,
 } from '../../src/runtime/search-repagination';
 
@@ -72,7 +71,6 @@ function mount(options: { pages: Record<number, ReturnType<typeof payload> | und
     readPageSize: () => options.capacity ?? 4,
     readPageCount: () => 9,
     now: () => NOW_MS,
-    writeFooter: () => undefined,
   });
   handle.apply(config);
   return { handle, requestPage };
@@ -234,12 +232,16 @@ describe('search repagination runtime', () => {
     });
     handle = createSearchRepagination({ document, target: window, requestPage, readPageSize: () => 4, readPageCount: () => 3 });
     handle.transformVideo(searchUrl(2, '动画', observedApiParams), second, config);
-    await vi.waitFor(() => expect(requestPage).toHaveBeenCalledWith(2));
+    await vi.waitFor(() => expect(requestPage).toHaveBeenCalledWith(3));
     const old = payload(3, [{ bvid: 'BVstale', pubdate: BEFORE }], 3);
     expect(handle.transformVideo(searchUrl(3, '旧关键词', observedApiParams), old, config)).toBeUndefined();
     expect(handle.transformVideo(searchUrl(3, '动画', { ...observedApiParams, pubtime_end_s: '1577836799' }), old, config)).toBeUndefined();
-    const result = handle.transformVideo(searchUrl(2, '动画', observedApiParams), second, config) as typeof second;
-    expect(result.data.result.map(item => item.bvid)).toEqual(['BVcurrent', 'BVthird1', 'BVthird2']);
+    const result = await vi.waitFor(() => {
+      const value = handle.transformVideo(searchUrl(2, '动画', observedApiParams), second, config);
+      expect(value).toBeDefined();
+      return value as typeof second;
+    });
+    expect(result.data.result.map(item => item.bvid)).toEqual(['BVcurrent', 'BVthird1']);
     handle.destroy();
   });
 
@@ -268,14 +270,13 @@ describe('search repagination runtime', () => {
         handle.transformVideo(searchUrl(page), page2, config);
         return true;
       },
-      writeFooter: () => undefined,
     });
     const first = handle.transformVideo(searchUrl(1), page1, config);
     expect(first).toBeUndefined();
     await vi.waitFor(() => expect(handle.transformVideo(searchUrl(1), page1, config)).toBeDefined());
     const result = handle.transformVideo(searchUrl(1), page1, config) as typeof page1;
     expect(result.data.result[0]).toEqual(page1.data.result[0]);
-    expect((result.data.result[1] as { data: Array<{ bvid: string }> }).data.map((item) => item.bvid)).toEqual(['BVold', 'BVnext', 'BVnext2']);
+    expect((result.data.result[1] as { data: Array<{ bvid: string }> }).data.map((item) => item.bvid)).toEqual(['BVold', 'BVnext']);
     handle.destroy();
   });
 
@@ -311,13 +312,15 @@ describe('search repagination runtime', () => {
       return out as { data: { result: Array<{ bvid: string }>; page: number; numPages: number } };
     });
     expect(reflowed.data.page).toBe(1);
-    expect(reflowed.data.numPages).toBe(2);
+    expect(reflowed.data.numPages).toBe(9);
     expect(reflowed.data.result.map((item) => item.bvid)).toEqual([
-      'BVpage1visible', 'BVpage2a', 'BVpage2b', 'BVpage2c',
+      'BVpage1visible', 'BVpage2a', 'BVpage2b',
     ]);
 
     const secondPage = handle.transformVideo(searchUrl(2), pages[2], config) as { data: { result: Array<{ bvid: string }> } };
-    expect(secondPage.data.result.map((item) => item.bvid)).toEqual(['BVpage2d']);
+    expect(secondPage.data.result.map((item) => item.bvid)).toEqual(['BVpage2c']);
+    const thirdPage = handle.transformVideo(searchUrl(3), pages[3], config) as typeof secondPage;
+    expect(thirdPage.data.result.map((item) => item.bvid)).toEqual(['BVpage2d']);
     handle.destroy();
   });
 
@@ -358,7 +361,6 @@ describe('search repagination runtime', () => {
       readPageSize: () => 4,
       readPageCount: () => 2,
       now: () => NOW_MS,
-      writeFooter: () => undefined,
     });
     handle.apply(config);
 
@@ -407,6 +409,47 @@ describe('search repagination runtime', () => {
     handle.destroy();
   });
 
+  it('从站点首屏状态补页并保留当前 URL 和原生页数', async () => {
+    const first = page1();
+    const all = {
+      ...first.data,
+      result: [
+        { result_type: 'activity', data: [{ id: 1 }] },
+        { result_type: 'video', data: first.data.result },
+      ],
+    };
+    const store = { searchAllResponse: all };
+    const app = document.createElement('div');
+    app.id = 'app';
+    Object.assign(app, { __vue_app__: { config: {
+      globalProperties: { $pinia: { _s: new Map([['searchResponse', store]]) } },
+    } } });
+    document.body.append(app);
+    const fetch = vi.fn<typeof window.fetch>().mockResolvedValueOnce(new Response(JSON.stringify(payload(2, [
+      { bvid: 'BVpage1visible', pubdate: BEFORE },
+      { bvid: 'BVnext', pubdate: BEFORE },
+      { bvid: 'BVnext2', pubdate: BEFORE },
+      { bvid: 'BVnext3', pubdate: BEFORE },
+    ]))));
+    vi.stubGlobal('fetch', fetch);
+    const handle = createSearchRepagination({ document, target: window, now: () => NOW_MS });
+    const href = window.location.href;
+    try {
+      handle.apply(config);
+      expect(store.searchAllResponse.result[1].data).toHaveLength(1);
+      await vi.waitFor(() => expect(store.searchAllResponse.result[1].data).toHaveLength(3));
+      expect(fetch.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('page'))).toEqual(['2']);
+      expect(store.searchAllResponse.result[0]).toEqual(all.result[0]);
+      expect(store.searchAllResponse.numPages).toBe(all.numPages);
+      expect(window.location.href).toBe(href);
+      handle.apply({ ...config, enabled: false });
+      expect(store.searchAllResponse).toEqual(all);
+    } finally {
+      handle.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('safely falls back to per-page filtering when a native request fails', async () => {
     const notices: string[] = [];
     let handle: SearchRepaginationHandle;
@@ -423,7 +466,6 @@ describe('search repagination runtime', () => {
       readPageCount: () => 9,
       now: () => NOW_MS,
       onNotice: (reason) => notices.push(reason),
-      writeFooter: () => undefined,
     });
     handle.apply(config);
     const out = handle.transformVideo(searchUrl(1), pages[1], config);
@@ -434,23 +476,14 @@ describe('search repagination runtime', () => {
     handle.destroy();
   });
 
-  it('refuses to rewrite signed URLs in the default native driver', async () => {
+  it('requests the next page without changing the URL or reusing signatures', () => {
     window.history.replaceState({}, '', '/all?keyword=test&page=1&w_rid=abc&wts=123');
     document.body.innerHTML = '';
-    const driver = createNativePageDriver(window, document);
-    expect(await driver(2)).toBe(false);
+    const url = searchProbeUrl(window.location, 2, 42);
+    expect(url.pathname).toBe('/x/web-interface/search/type');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ keyword: 'test', search_type: 'video', page: '2', page_size: '42' });
     expect(window.location.search).toContain('w_rid=abc');
     window.history.replaceState({}, '', '/all?keyword=test&page=1');
   });
 
-  it('rewrites the visible footer total and page count without touching page buttons', () => {
-    document.body.innerHTML = '<div class="vui_pagenation"><span class="search-page-count">共 180 条</span><button aria-label="第 1 页">1</button><button aria-label="第 2 页">2</button><button aria-label="第 3 页">3</button><button aria-label="下一页">下一页</button></div>';
-    writeSearchFooter(document, 6, 2);
-    const footer = document.querySelector('.vui_pagenation') as HTMLElement;
-    expect(footer.querySelector('.search-page-count')?.textContent).toBe('共 6 条');
-    expect(footer.getAttribute('data-search-reflow-pages')).toBe('2');
-    expect((footer.querySelector('[aria-label="第 3 页"]') as HTMLElement).hidden).toBe(true);
-    expect((footer.querySelector('[aria-label="下一页"]') as HTMLElement).hidden).toBe(false);
-    document.body.innerHTML = '';
-  });
 });

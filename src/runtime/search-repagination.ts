@@ -3,9 +3,9 @@
  *
  * 搜索页在响应进入页面前就被过滤，导致某些页可见结果稀疏。控制器会：
  * 1. 缓存页面原生搜索响应（按页，只保留条目 id 与载荷引用）；
- * 2. 当前页可见数低于原页容量一半时，通过页面原生分页控件/请求继续扫描后两页；
+ * 2. 当前页可见数低于原页容量一半时，后台请求后续最多两页；
  * 3. 用纯核心 `planSearchReflow` 合并、按 BV 号去重并按原页容量重新分配；
- * 4. 对扫描范围内的每一页返回重排后的结果切片，并恢复用户原始页码与 URL；
+ * 4. 更新当前页的搜索状态，并对后续原生响应返回已重排的结果；
  * 5. 后续页自然排除已经前移到前面页的视频。
  *
  * 任何原生请求或数据结构异常都安全退回现有的逐页过滤：不抛错、不改写 WBI 签名 URL。
@@ -18,8 +18,6 @@ import {
   normalizeSearchResultRecord,
   planSearchReflow,
   replaceSearchPayloadItems,
-  replaceSearchPayloadSummary,
-  searchFooterSummary,
   searchItemId,
   type SearchItemInput,
   type SearchPageSnapshot,
@@ -27,6 +25,7 @@ import {
 } from '../core/search-repagination';
 import type { FilterConfig } from '../core/types';
 import { devLog } from '../core/dev-log';
+import { filterVideoPayloadDetailed } from '../page/network-hook';
 
 export interface SearchRepaginationOptions {
   document?: Document;
@@ -36,13 +35,9 @@ export interface SearchRepaginationOptions {
   /** 读取已知总页数；null 表示未知。 */
   readPageCount?: (documentRef: Document) => number | null;
   /**
-   * 触发一次原生分页并等待该页数字响应被捕获。缺省实现优先点击页面原生分页
-   * 控件，其次改写 URL 并派发 popstate，由 B 站自身发起带签名的分页请求。
-   * 返回 false 表示未取得该页数据。测试可注入。
+   * 请求补页数据。测试可直接提供载荷，或通过 transformVideo 模拟已捕获的响应。
    */
-  requestPage?: (page: number) => Promise<boolean>;
-  /** 在当前页重排后写入页脚总数与页数。 */
-  writeFooter?: (documentRef: Document, total: number, pages: number) => void;
+  requestPage?: (page: number) => Promise<unknown>;
   onNotice?: (reason: 'repagination-failed') => void;
   now?: () => number;
 }
@@ -204,11 +199,6 @@ function extractItems(payload: unknown, page: number): { items: SearchItemInput[
   return { items: mapped.map(({ entry }) => entry), raw: mapped.map(({ item }) => item) };
 }
 
-function stateStore(_target: Window | undefined): Map<string, RepaginationState> {
-  // 补齐状态按控制器实例保存；SPA 路由重挂载会重建控制器，避免旧计划串到新关键字。
-  return new Map();
-}
-
 const PAGE_SIZE_ATTR = 'data-search-reflow-page-size';
 const PAGE_COUNT_ATTR = 'data-search-reflow-page-count';
 
@@ -220,107 +210,25 @@ function readPageCount(documentRef: Document): number | null {
   return toPositiveInt(documentRef.documentElement?.getAttribute(PAGE_COUNT_ATTR));
 }
 
-/**
- * 默认原生分页驱动：优先点击页面原生分页控件；不可用时改写 URL 并派发 popstate，
- * 由 B 站自身发起带签名的分页请求。永不直接改写含 WBI 签名的请求 URL。
- */
-export function createNativePageDriver(target: Window, documentRef: Document): (page: number) => Promise<boolean> {
-  const wait = (ms: number): Promise<void> => new Promise((resolve) => {
-    target.setTimeout(resolve, ms);
-  });
-  const findControl = (page: number): HTMLElement | null => {
-    const containers = documentRef.querySelectorAll<HTMLElement>('.vui_pagenation, .page-wrap, .search-pagination');
-    const scopes = containers.length > 0 ? Array.from(containers) : [documentRef.documentElement];
-    for (const scope of scopes) {
-      if (!scope) continue;
-      const controls = Array.from(scope.querySelectorAll<HTMLElement>('a, button, li'));
-      const match = controls.find((element) => {
-        const text = element.textContent?.trim();
-        if (text === String(page)) return true;
-        const href = element.getAttribute('href') ?? '';
-        if (!href) return false;
-        try {
-          return new URL(href, target.location.href).searchParams.get('page') === String(page);
-        } catch {
-          return false;
-        }
-      });
-      if (match) return match;
-    }
-    return null;
-  };
-  return async (page: number): Promise<boolean> => {
-    const searchKey = readSearchLocation(target.location).key;
-    const isSameSearch = (): boolean => readSearchLocation(target.location).key === searchKey;
-    const control = findControl(page);
-    if (control) {
-      control.click();
-      await wait(500);
-      return isSameSearch();
-    }
-    try {
-      if (!isSameSearch()) return false;
-      const url = new URL(target.location.href);
-      if (Array.from(url.searchParams.keys()).some((name) => SIGNATURE_SEARCH_PARAMS.has(name))) return false;
-      url.searchParams.set('page', String(page));
-      target.history.pushState({}, '', url.toString());
-      target.dispatchEvent(new PopStateEvent('popstate'));
-      await wait(500);
-      return isSameSearch();
-    } catch {
-      return false;
-    }
-  };
+interface SearchStore {
+  searchAllResponse?: unknown;
+  searchTypeResponse?: unknown;
 }
 
-const FOOTER_TOTAL_SELECTOR = '[data-search-reflow-total]';
-const FOOTER_TOTAL_TEXT = /(共|找到|约)\s*\d+\s*(条|个)?/;
-
-/** 在节点文本中定位“共 N 条”式的总数文本并只替换数字，保留分页按钮等其它内容。 */
-function replaceTotalText(node: Element, total: number): boolean {
-  const walker = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-  let current = walker.nextNode();
-  while (current) {
-    const text = current.textContent ?? '';
-    if (FOOTER_TOTAL_TEXT.test(text)) {
-      current.textContent = text.replace(/\d+/, String(total));
-      return true;
-    }
-    current = walker.nextNode();
-  }
-  return false;
+function readSearchStores(documentRef: Document | undefined) {
+  const app = documentRef?.getElementById('app') as (HTMLElement & {
+    __vue_app__?: { config: { globalProperties: { $pinia?: { _s: Map<string, SearchStore> } } } };
+  }) | null;
+  return app?.__vue_app__?.config.globalProperties.$pinia?._s;
 }
 
-/**
- * 按已扫描范围重写页脚总数与页数。只替换明确的“共 N 条”总数文本，
- * 不重写页码按钮；找不到稳定目标时只在容器上写入页数属性，保持 B 站原分页交互。
- */
-export function writeSearchFooter(documentRef: Document, total: number, pages: number): void {
-  const explicit = documentRef.querySelector<HTMLElement>(FOOTER_TOTAL_SELECTOR);
-  if (explicit) {
-    explicit.textContent = String(total);
-    explicit.setAttribute('data-search-reflow-pages', String(pages));
-    return;
-  }
-  const container = documentRef.querySelector<HTMLElement>('.vui_pagenation, .page-wrap, .search-pagination');
-  if (!container) return;
-  container.setAttribute('data-search-reflow-total', '1');
-  container.setAttribute('data-search-reflow-pages', String(pages));
-  const current = toPositiveInt(new URL(documentRef.defaultView?.location.href ?? '/', documentRef.baseURI).searchParams.get('page')) ?? 1;
-  for (const control of Array.from(container.querySelectorAll<HTMLElement>('[aria-label^="第 "]'))) {
-    const match = /^第\s*(\d+)\s*页/.exec(control.getAttribute('aria-label') ?? '');
-    if (!match) continue;
-    const page = Number(match[1]);
-    control.hidden = page > pages;
-  }
-  const next = container.querySelector<HTMLElement>('[aria-label="下一页"]');
-  if (next) {
-    next.hidden = current >= pages;
-    next.setAttribute('aria-disabled', String(current >= pages));
-  }
-  const totalNode = documentRef.querySelector<HTMLElement>('.search-page-count, .num, .vui_pagenation__total, .page-total')
-    ?? container;
-  replaceTotalText(totalNode, total);
+export function searchProbeUrl(location: Location, page: number, pageSize: number): URL {
+  const url = new URL('https://api.bilibili.com/x/web-interface/search/type');
+  url.search = stableSearchQuery(new URLSearchParams(location.search));
+  url.searchParams.set('search_type', 'video');
+  url.searchParams.set('page', String(page));
+  url.searchParams.set('page_size', String(pageSize));
+  return url;
 }
 
 export function createSearchRepagination(options: SearchRepaginationOptions = {}): SearchRepaginationHandle {
@@ -330,13 +238,14 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
   const now = options.now ?? (() => Date.now());
   const readPageSizeFn = options.readPageSize ?? readPageSize;
   const readPageCountFn = options.readPageCount ?? readPageCount;
-  const footerWriter = options.writeFooter ?? writeSearchFooter;
-
-  const stateMap = stateStore(target);
+  const stateMap = new Map<string, RepaginationState>();
   let currentCacheKey: string | null = null;
   let currentCache: SearchResultCache | null = null;
   let config: FilterConfig = { cutoffMinute: null, enabled: false, supplementBudget: 20, debug: false };
   let destroyed = false;
+  let initialObserver: MutationObserver | undefined;
+  let nativeResult: { key: string; page: number; payload: unknown; capacity: number } | undefined;
+  const fetchPage = target?.fetch?.bind(target);
 
   const location = (): Location | null => target?.location ?? null;
 
@@ -384,7 +293,7 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
     const meta = collectSearchPayload(payload);
     const { items, raw } = extractItems(payload, page);
     if (meta.numPages !== null) cache.observedPages = cache.observedPages === null ? meta.numPages : Math.max(cache.observedPages, meta.numPages);
-    if (items.length === 0) return;
+    if (cache.itemsByPage.has(page)) return;
     cache.itemsByPage.set(page, items);
     items.forEach((entry, index) => {
       // 去重时保留首次出现的原始条目，避免后续页覆盖前页的载荷引用。
@@ -402,7 +311,7 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
     return snapshots;
   };
 
-  const buildPlan = (anchorPage: number, endPage: number, cap: number): SearchReflowPlan => planSearchReflow(
+  const buildPlan = (anchorPage: number, endPage: number, cap: number, preservePages = false): SearchReflowPlan => planSearchReflow(
     buildSnapshots(anchorPage, endPage),
     {
       cutoff: config.cutoffMinute,
@@ -411,13 +320,14 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
       originalPage: anchorPage,
       endPage,
       capacity: cap,
+      preservePages,
     },
   );
 
-  const slicePayload = (payload: unknown, ids: readonly string[], summary: { total: number; pages: number }): unknown => {
+  const slicePayload = (payload: unknown, ids: readonly string[]): unknown => {
     const cache = activeCache();
     const selected = ids.map((id) => cache.rawById.get(id)).filter((item): item is unknown => item !== undefined);
-    return replaceSearchPayloadSummary(replaceSearchPayloadItems(payload, selected), summary);
+    return replaceSearchPayloadItems(payload, selected);
   };
 
   /** 重排后最后一页的可见数，用于判断是否还需继续探测。 */
@@ -426,41 +336,39 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
     return lastKey === undefined ? 0 : (plan.pages.get(lastKey)?.length ?? 0);
   };
 
-  const requestPage = options.requestPage ?? ((page: number): Promise<boolean> => {
-    if (!target || !documentRef) return Promise.resolve(false);
-    return createNativePageDriver(target, documentRef)(page);
-  });
-
-  /** 恢复用户原始 URL 的 page 参数，避免探测留下的页码。 */
-  const restoreUrl = (key: string, pageParam: string, cache: SearchResultCache): void => {
-    if (!target || !isCurrentSearch(key, cache)) return;
-    try {
-      const url = new URL(target.location.href);
-      const current = url.searchParams.get('page') ?? '';
-      if (current === pageParam) return;
-      if (pageParam) url.searchParams.set('page', pageParam);
-      else url.searchParams.delete('page');
-      target.history.replaceState(target.history.state, '', url.toString());
-    } catch {
-      // 无法恢复时保持当前 URL。
+  const publish = (result: NonNullable<typeof nativeResult>, payload: unknown): void => {
+    const loc = location();
+    if (!loc) return;
+    const { key, page } = readSearchLocation(loc);
+    if (result.key !== key || result.page !== page) return;
+    const stores = readSearchStores(documentRef);
+    const data = (payload as { data?: unknown }).data;
+    const items = (result.payload as { data?: { result?: Array<{ result_type?: string }> } }).data?.result;
+    const grouped = Array.isArray(items) && items.some((item) => item?.result_type === 'video');
+    const store = stores?.get(grouped ? 'searchResponse' : 'searchTypeResponse');
+    if (store && data) {
+      if (grouped) store.searchAllResponse = data;
+      else store.searchTypeResponse = data;
     }
   };
 
-  const waitForPage = async (page: number, key: string, cache: SearchResultCache, timeoutMs = 2000): Promise<boolean> => {
-    const start = now();
-    const maxAttempts = 40;
-    for (let attempt = 0; attempt < maxAttempts && !destroyed && isCurrentSearch(key, cache); attempt += 1) {
-      if (activeCache().itemsByPage.has(page)) return true;
-      if (now() - start >= timeoutMs) break;
-      await new Promise((resolve) => target?.setTimeout(resolve, 100));
-    }
-    return !destroyed && isCurrentSearch(key, cache) && activeCache().itemsByPage.has(page);
+  const requestPage = async (page: number, cap: number): Promise<unknown> => {
+    if (options.requestPage) return options.requestPage(page);
+    const loc = location();
+    if (!fetchPage || !loc) return false;
+    const response = await fetchPage(searchProbeUrl(loc, page, cap), {
+      credentials: 'include',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return false;
+    const payload = await response.json() as { code?: number };
+    return payload?.code === 0 ? payload : false;
   };
 
   const regionFor = (state: RepaginationState, page: number): RepaginationRegion | undefined =>
     state.regions.find((region) => page >= region.anchorPage && page <= region.endPage);
 
-  const runProbe = async (anchorPage: number, key: string, pageParam: string, cache: SearchResultCache): Promise<void> => {
+  const runProbe = async (anchorPage: number, key: string, cache: SearchResultCache): Promise<void> => {
     if (cache.probing || destroyed || !isCurrentSearch(key, cache)) return;
     cache.probing = true;
     try {
@@ -480,9 +388,10 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
         if (!needsMore) break;
         const nextPage = lastPage + 1;
         if (totalKnown !== null && nextPage > totalKnown) { confirmedEnd = true; break; }
-        const ok = await requestPage(nextPage);
+        const result = activeCache().itemsByPage.has(nextPage) || await requestPage(nextPage, cap);
         if (destroyed || !isCurrentSearch(key, cache)) return;
-        if (!ok || !(await waitForPage(nextPage, key, cache))) {
+        if (result && typeof result === 'object' && collectSearchPayload(result).page === nextPage) storePayload(nextPage, result);
+        if (!result || !activeCache().itemsByPage.has(nextPage)) {
           if (isCurrentSearch(key, cache)) notify('repagination-failed');
           break;
         }
@@ -509,7 +418,7 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
       }
       stateMap.set(key, state);
 
-      const plan = buildPlan(anchorPage, lastPage, cap);
+      const plan = buildPlan(anchorPage, lastPage, cap, true);
       if (__TIME_FILTER_DEV__) {
         devLog.log({
           reason: 'repagination',
@@ -525,12 +434,10 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
           },
         });
       }
-      // 扫描后回到用户原始页并恢复 URL；B 站重新请求该页时返回补齐后的切片。
-      if (lastPage !== anchorPage) {
-        await requestPage(anchorPage);
-        if (!isCurrentSearch(key, cache)) return;
+      if (nativeResult?.key === key && nativeResult.page >= anchorPage && nativeResult.page <= lastPage) {
+        const ids = plan.pages.get(nativeResult.page) ?? [];
+        publish(nativeResult, slicePayload(nativeResult.payload, ids));
       }
-      restoreUrl(key, pageParam, cache);
     } catch {
       if (isCurrentSearch(key, cache)) notify('repagination-failed');
     } finally {
@@ -538,25 +445,11 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
     }
   };
 
-  return {
-    apply(next: FilterConfig) {
-      config = { ...next };
-    },
-    transformVideo(url: string, payload: unknown, next: FilterConfig): unknown | undefined {
-      if (destroyed || !isSearchRoute()) return undefined;
-      config = { ...next };
+  const transform = (key: string, page: number, payload: unknown, pageSize: number): unknown | undefined => {
+      const loc = location()!;
+      const { page: locationPage } = readSearchLocation(loc);
+      if (page === locationPage) nativeResult = { key, page, payload, capacity: pageSize };
       if (!config.enabled || !config.cutoffMinute) return undefined;
-
-      const loc = location();
-      if (!loc) return undefined;
-      const { page: locationPage, key, pageParam } = readSearchLocation(loc);
-      const request = readSearchRequest(url, loc);
-      if (!request || request.key !== key) return undefined;
-      const meta = collectSearchPayload(payload);
-      // 只处理可识别的搜索响应；其它视频响应（相关推荐、详情等）直接放行。
-      if (meta.items.length === 0) return undefined;
-      if (meta.page !== null && meta.page !== request.page) return undefined;
-      const page = request.page;
       const cache = activateCache(key);
       storePayload(page, payload);
 
@@ -564,23 +457,69 @@ export function createSearchRepagination(options: SearchRepaginationOptions = {}
       const region = state ? regionFor(state, page) : undefined;
       if (region?.planned) {
         const cap = capacity();
-        const plan = buildPlan(region.anchorPage, region.endPage, cap);
+        const plan = buildPlan(region.anchorPage, region.endPage, cap, true);
         const slice = plan.pages.get(page) ?? [];
-        const footer = searchFooterSummary(plan);
-        footerWriter(documentRef as Document, footer.total, footer.pages);
         // 已生成计划时始终返回该页切片（即使为空），确保已前移的视频不再在后续页重复出现。
-        return slicePayload(payload, slice, footer);
+        return slicePayload(payload, slice);
       }
 
       const cap = capacity();
       const currentItems = activeCache().itemsByPage.get(page) ?? [];
       if (page === locationPage && !cache.probing && !region && needsRepagination(countVisible(currentItems), cap)) {
-        void runProbe(page, key, pageParam, cache);
+        void runProbe(page, key, cache);
       }
       return undefined;
+  };
+
+  const mountInitial = (): boolean => {
+    const loc = location();
+    if (!loc) return false;
+    const { key, page } = readSearchLocation(loc);
+    const store = readSearchStores(documentRef)?.get('searchResponse');
+    const data = store?.searchAllResponse;
+    if (!store || !data) return false;
+    const payload = { data };
+    const meta = collectSearchPayload(payload);
+    if (page !== meta.page || meta.items.length === 0 || nativeResult) return true;
+    const filtered = transform(key, page, payload, meta.items.length);
+    if (config.enabled) publish(nativeResult!, filtered ?? filterVideoPayloadDetailed(payload, config).payload);
+    return true;
+  };
+
+  return {
+    apply(next: FilterConfig) {
+      if (config.enabled === next.enabled && config.cutoffMinute === next.cutoffMinute) return;
+      config = { ...next };
+      currentCache = null;
+      currentCacheKey = null;
+      stateMap.clear();
+      if (!nativeResult && !mountInitial() && documentRef && !initialObserver) {
+        initialObserver = new MutationObserver(() => {
+          if (mountInitial()) initialObserver?.disconnect();
+        });
+        initialObserver.observe(documentRef, { childList: true, subtree: true, attributes: true, attributeFilter: ['id'] });
+      } else if (nativeResult) {
+        const { key, page, payload, capacity: pageSize } = nativeResult;
+        const loc = location();
+        if (!loc || readSearchLocation(loc).key !== key || readSearchLocation(loc).page !== page) return;
+        const filtered = transform(key, page, payload, pageSize);
+        publish(nativeResult, filtered ?? filterVideoPayloadDetailed(payload, config).payload);
+      }
+    },
+    transformVideo(url: string, payload: unknown, next: FilterConfig): unknown | undefined {
+      if (destroyed || !isSearchRoute()) return undefined;
+      const loc = location();
+      if (!loc) return undefined;
+      const request = readSearchRequest(url, loc);
+      if (!request) return undefined;
+      const meta = collectSearchPayload(payload);
+      if (meta.items.length === 0 || (meta.page !== null && meta.page !== request.page)) return undefined;
+      config = { ...next };
+      return transform(request.key, request.page, payload, meta.items.length);
     },
     destroy() {
       destroyed = true;
+      initialObserver?.disconnect();
       if (target) {
         const host = target as Window & { [CONTROLLER_KEY]?: SearchRepaginationHandle };
         if (host[CONTROLLER_KEY] === this) delete host[CONTROLLER_KEY];

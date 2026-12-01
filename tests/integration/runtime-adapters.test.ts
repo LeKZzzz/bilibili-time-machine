@@ -22,6 +22,9 @@ describe('runtime adapters', () => {
     expect(matchSupportedRoute({ hostname: 'www.bilibili.com', pathname: '/video/BV1abc' }).kind).toBe('video');
     expect(matchSupportedRoute({ hostname: 'search.bilibili.com', pathname: '/all' }).kind).toBe('search');
     expect(matchSupportedRoute({ hostname: 'space.bilibili.com', pathname: '/123/video' }).kind).toBe('space-videos');
+    expect(matchSupportedRoute({ hostname: 'space.bilibili.com', pathname: '/95117517/upload/video' }).kind).toBe('space-videos');
+    expect(matchSupportedRoute({ hostname: 'space.bilibili.com', pathname: '/95117517/upload/audio' }).supported).toBe(false);
+    expect(matchSupportedRoute({ hostname: 'www.bilibili.com', pathname: '/c/douga/' }).kind).toBe('partition');
     expect(matchSupportedRoute({ hostname: 't.bilibili.com', pathname: '/' }).kind).toBe('dynamic');
     expect(matchSupportedRoute({ hostname: 'space.bilibili.com', pathname: '/123/dynamic' }).kind).toBe('dynamic');
     expect(matchSupportedRoute({ hostname: 'evil.example', pathname: '/video/BV1abc' }).installHook).toBe(false);

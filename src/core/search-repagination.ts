@@ -65,6 +65,8 @@ export interface SearchReflowOptions {
   endPage: number;
   /** 原页容量；缺省时使用原页快照条目数，再缺省为 30。 */
   capacity?: number;
+  /** 原生分页在空结果时消失，尽量给扫描范围内的每页保留一条。 */
+  preservePages?: boolean;
 }
 
 export interface SearchFooterSummary {
@@ -211,14 +213,24 @@ export function planSearchReflow(
     if (snapshot.page === options.originalPage) originalVisible = pageVisible;
   }
 
+  const lastPopulatedPage = options.preservePages
+    ? Math.min(endPage, startPage + visible.length - 1)
+    : startPage;
+  let targetPage = startPage;
+  let pageSize = 0;
   visible.forEach((entry, index) => {
-    const targetPage = startPage + Math.floor(index / capacity);
+    const reserved = Math.max(0, lastPopulatedPage - targetPage);
+    if (pageSize === capacity || (pageSize > 0 && visible.length - index <= reserved)) {
+      targetPage += 1;
+      pageSize = 0;
+    }
     if (targetPage > endPage) {
       states.set(entry.id, 'drop');
       return;
     }
     const list = pages.get(targetPage) ?? [];
     list.push(entry.id);
+    pageSize += 1;
     pages.set(targetPage, list);
     states.set(entry.id, targetPage < entry.originalPage ? 'advance' : 'keep');
     if (targetPage < entry.originalPage) advancedIds.add(entry.id);
@@ -234,7 +246,7 @@ export function planSearchReflow(
     advancedIds,
     originalVisible,
     total: visible.length,
-    pageCount: Math.max(1, Math.ceil(visible.length / capacity)),
+    pageCount: Math.max(1, pages.size),
   };
 }
 
