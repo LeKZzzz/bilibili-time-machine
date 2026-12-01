@@ -1,9 +1,10 @@
 import { classifyVideo } from '../core/video';
+import { filterDanmakuSegment } from '../core/danmaku-protobuf';
 import { isAnimationDetailRequest } from '../playback/filter-context';
 import type { FilterConfig, VideoRecord } from '../core/types';
 import { devLog } from '../core/dev-log';
 import { adaptCommentPayload, isCommentUrl } from './comment-adapter';
-import { adaptDanmakuResponse, isDanmakuUrl } from './danmaku-adapter';
+import { adaptDanmakuResponse, danmakuResponseFormat } from './danmaku-adapter';
 import { adaptDynamicPayload, isDynamicUrl } from './dynamic-adapter';
 
 export interface NetworkHookOptions {
@@ -194,6 +195,14 @@ export function installNetworkHook(options: NetworkHookOptions = {}): NetworkHoo
     }
     options.onNotice?.(reason);
   };
+  const filterSegment = (url: string, body: ArrayBuffer, config: FilterConfig): ArrayBuffer => {
+    const result = filterDanmakuSegment(body, config.cutoffMinute);
+    if (!result.ok) notify('parse-failed', { adapter: 'danmaku' }, url);
+    if (__TIME_FILTER_DEV__) logNetwork(url, 'danmaku', {
+      total: result.total, visible: result.total - result.hidden, hidden: result.hidden,
+    }, result.ok);
+    return result.body;
+  };
   const originalFetch = options.fetch ?? target.fetch?.bind(target);
   if (!originalFetch) {
     notify('hook-failed', { cause: 'fetch-unavailable' });
@@ -204,20 +213,31 @@ export function installNetworkHook(options: NetworkHookOptions = {}): NetworkHoo
     const response = await originalFetch(input, init);
     if (!active) return response;
     const url = asUrl(input);
-    if (!isCommentUrl(url) && !isDanmakuUrl(url) && !isDynamicUrl(url) && !isVideoResponseUrl(url)) return response;
+    const danmaku = danmakuResponseFormat(url);
+    if (!isCommentUrl(url) && !danmaku && !isDynamicUrl(url) && !isVideoResponseUrl(url)) return response;
+    if (danmaku === 'protobuf' && (!response.ok || response.status === 204 || response.status === 205)) return response;
     let config: FilterConfig;
     try {
       config = await resolveConfig(options);
     } catch {
       notify('config-read-failed');
-      return new Response('', { status: response.status, statusText: response.statusText, headers: response.headers });
+      return new Response(danmaku === 'protobuf' ? null : '', { status: response.status, statusText: response.statusText, headers: response.headers });
     }
     if (!config.enabled) {
       if (__TIME_FILTER_DEV__) logBypassed(url);
       return response;
     }
     try {
-      if (isDanmakuUrl(url)) {
+      if (danmaku === 'protobuf') {
+        const body = await response.clone().arrayBuffer();
+        const filtered = filterSegment(url, body, config);
+        if (filtered === body) return response;
+        const headers = new Headers(response.headers);
+        headers.delete('content-length');
+        headers.delete('content-encoding');
+        return new Response(filtered, { status: response.status, statusText: response.statusText, headers });
+      }
+      if (danmaku === 'xml') {
         const text = await response.clone().text();
         const result = adaptDanmakuResponse(url, text, { cutoff: config.cutoffMinute, enabled: true });
         if (__TIME_FILTER_DEV__) {
@@ -243,7 +263,7 @@ export function installNetworkHook(options: NetworkHookOptions = {}): NetworkHoo
       });
     } catch {
       notify('parse-failed', undefined, url);
-      return new Response('', { status: response.status, statusText: response.statusText, headers: response.headers });
+      return new Response(danmaku === 'protobuf' ? null : '', { status: response.status, statusText: response.statusText, headers: response.headers });
     }
   };
   try {
@@ -264,7 +284,8 @@ export function installNetworkHook(options: NetworkHookOptions = {}): NetworkHoo
   if (xhrHooked) {
     const open = function(this: XMLHttpRequest, method: string, url: string | URL, ...rest: unknown[]) {
       const requestUrl = String(url);
-      const controlled = isCommentUrl(requestUrl) || isDanmakuUrl(requestUrl) || isDynamicUrl(requestUrl) || isVideoResponseUrl(requestUrl);
+      const danmaku = danmakuResponseFormat(requestUrl);
+      const controlled = isCommentUrl(requestUrl) || danmaku !== null || isDynamicUrl(requestUrl) || isVideoResponseUrl(requestUrl);
       // 未知配置按早于所有有效 Unix 时间的截止值隐藏已识别列表，保留响应包装与分页元数据。
       const hiddenConfig: FilterConfig = { cutoffMinute: '0001-01-01T00:00', enabled: true, supplementBudget: 0, debug: false };
       let configured: FilterConfig | undefined;
@@ -309,9 +330,18 @@ export function installNetworkHook(options: NetworkHookOptions = {}): NetworkHoo
         // 先调用原生 getter，保留 responseType=json 时 responseText 抛错等浏览器语义。
         const raw = (asText ? nativeText : nativeResponse)!.call(this) as unknown;
         const responseType = this.responseType || 'text';
-        if (!active || !controlled || (isDanmakuUrl(requestUrl)
-          ? responseType !== 'text'
-          : responseType !== 'text' && responseType !== 'json')) return raw;
+        if (!active || !controlled) return raw;
+        if (danmaku === 'protobuf') {
+          if (responseType !== 'arraybuffer' || this.readyState !== 4 || raw === null || this.status < 200 || this.status >= 300) return raw;
+          const config = readConfig();
+          if (!config.enabled) return raw;
+          const key = JSON.stringify(config);
+          if (!cache || cache.raw !== raw || cache.key !== key) {
+            cache = { raw, key, value: filterSegment(requestUrl, raw as ArrayBuffer, config), text: '' };
+          }
+          return cache.value;
+        }
+        if (responseType !== 'text' && (danmaku === 'xml' || responseType !== 'json')) return raw;
         if (this.readyState < 3) return raw;
         const config = readConfig();
         if (!config.enabled) {
@@ -326,10 +356,10 @@ export function installNetworkHook(options: NetworkHookOptions = {}): NetworkHoo
           cache = current;
           const apply = (value: unknown): void => {
             current.value = value;
-            current.text = responseType === 'json' || !isDanmakuUrl(requestUrl) ? JSON.stringify(value) : String(value);
+            current.text = responseType === 'json' || danmaku !== 'xml' ? JSON.stringify(value) : String(value);
           };
           try {
-            if (isDanmakuUrl(requestUrl)) {
+            if (danmaku === 'xml') {
               const adapted = adaptDanmakuResponse(requestUrl, raw, { cutoff: config.cutoffMinute, enabled: true });
               if (!adapted.result.ok) notify('parse-failed', { adapter: 'danmaku' }, requestUrl);
               if (__TIME_FILTER_DEV__) logNetwork(requestUrl, 'danmaku', {
